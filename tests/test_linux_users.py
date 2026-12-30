@@ -229,3 +229,99 @@ def test_discover_script_valid_bash():
     r = subprocess.run(["bash", "-n"], input=lu.DISCOVER_SCRIPT, text=True,
                        capture_output=True)
     assert r.returncode == 0, r.stderr
+
+
+# --- apply safety -----------------------------------------------------------
+
+def _run_locally(script, tmp_path):
+    """Run a generated script with usermod/chage stubbed out."""
+    import subprocess
+    for tool in ("usermod", "chage"):
+        stub = tmp_path / tool
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    env = dict(os.environ, PATH="%s:%s" % (tmp_path, os.environ["PATH"]))
+    return subprocess.run(["bash"], input=script, text=True, env=env,
+                          capture_output=True, cwd=str(tmp_path))
+
+
+@pytest.mark.parametrize("name", ["$(touch pwned)", "`touch pwned`",
+                                  "x\";touch pwned;\"", "%s"])
+def test_lock_script_never_executes_a_name(tmp_path, name):
+    out = _run_locally(lu.build_lock_script([name], expire=True), tmp_path)
+    assert not (tmp_path / "pwned").exists()
+    locked, _ = lu._parse_lock(Result("h", ok=True, stdout=out.stdout))
+    assert locked == [name]
+
+
+def test_unusual_name_is_flagged_not_a_candidate():
+    body = fixture("discover_host.txt").replace("bob", "$(id)")
+    r = lu.host_record(Result("h", ok=True, stdout=body), SERVICE, set(), 90)
+    assert "$(id)" not in {c["user"] for c in r["candidates"]}
+    acc = next(a for a in r["accounts"] if a["name"] == "$(id)")
+    assert any("unusual" in f for f in acc["flags"])
+
+
+@pytest.mark.parametrize("sep", ["\x0b", "\x0c", "\r", "\x1c", "\x85", "\u2028"])
+def test_key_comment_cannot_forge_a_section(sep):
+    forged = "alice|ssh-ed25519|x%s===LASTLOG===%salice|400" % (sep, sep)
+    body = fixture("discover_host.txt").replace("===END===", forged + "\n===END===")
+    r = lu.host_record(Result("h", ok=True, stdout=body), SERVICE, set(), 90)
+    assert "alice" not in {c["user"] for c in r["candidates"]}
+
+
+def test_session_login_user_is_protected():
+    body = fixture("discover_host.txt").replace(
+        "===PASSWD===", "login_user=bob\n===PASSWD===", 1)
+    r = lu.host_record(Result("h", ok=True, stdout=body), SERVICE, set(), 90)
+    assert "bob" not in {c["user"] for c in r["candidates"]}
+
+
+def _apply(monkeypatch, tmp_path, label, hosts, user=None, lock=None, expire=False):
+    import argparse
+    seen = []
+
+    def fake(host, script, cfg):
+        seen.append((host, script))
+        if script == lu.DISCOVER_SCRIPT:
+            return Result(label, ok=True, stdout=fixture("discover_host.txt"))
+        return lock or Result(label, ok=True, stdout=(
+            "===LOCK===\nbob|ok\neve|ok\nolduser|ok\n===END===\n"))
+    monkeypatch.setattr(lu, "run_one", fake)
+    r = lu.host_record(Result(label, ok=True, stdout=fixture("discover_host.txt")),
+                       SERVICE, set(), 90)
+    plan = lu.build_plan([r], 90, SERVICE, set())
+    args = argparse.Namespace(protect=[], user=user, stale_days=90, expire=expire,
+                              force=True, results=str(tmp_path / "r.json"))
+    return lu.do_apply(plan, hosts, None, args), seen
+
+
+def test_apply_matches_host_written_with_user_and_port(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": "admin", "port": "2222"}
+    res, seen = _apply(monkeypatch, tmp_path, "admin@web01:2222", [host])
+    assert res[0]["status"] == "applied"
+    assert all(h == host for h, _ in seen)
+
+
+def test_apply_never_connects_outside_the_host_list(monkeypatch, tmp_path):
+    other = {"target": "other", "user": None, "port": None}
+    res, seen = _apply(monkeypatch, tmp_path, "web01", [other])
+    assert seen == [] and res[0]["status"] == "not_in_hosts"
+
+
+def test_apply_protects_current_and_per_host_user(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": "eve", "port": None}
+    _, seen = _apply(monkeypatch, tmp_path, "eve@web01", [host], user="bob")
+    lock = seen[-1][1]
+    assert "olduser" in lock and "bob" not in lock and "eve" not in lock
+
+
+def test_apply_reports_a_broken_lock_run(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": None, "port": None}
+    broken = Result("web01", ok=False, error="connection reset",
+                    stdout="===LOCK===\nbob|ok\n")
+    res, _ = _apply(monkeypatch, tmp_path, "web01", [host], lock=broken)
+    assert res[0]["status"] == "error"
+    assert res[0]["locked"] == ["bob"]
+    assert res[0]["unknown"] == ["eve", "olduser"]
+    assert res[0]["error"] == "connection reset"

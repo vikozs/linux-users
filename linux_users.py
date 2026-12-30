@@ -31,22 +31,30 @@ control (see .gitignore). Shadow hashes are never collected or written.
 import argparse
 import datetime as _dt
 import json
+import os
 import re
+import stat
 import sys
 
 from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.0.1"
-BUILD = "2026-12-30.1.0.1"
+__version__ = "1.1.0"
+BUILD = "2026-12-30.1.1.0"
 
 PLAN_SCHEMA = "linux-users.account-plan"
 RESULT_SCHEMA = "linux-users.apply-result"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+
+EXIT_OK, EXIT_USAGE, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 2, 3, 130
 
 STALE_DAYS_DEFAULT = 90
 LOGIN_UID_MIN = 1000
-NOLOGIN_SHELLS = {"/usr/sbin/nologin", "/sbin/nologin", "/bin/false",
-                  "/usr/bin/false", "", "/bin/sync"}
+# An empty shell field is not here: it means /bin/sh.
+NOLOGIN_SHELLS = {d + "/" + name for name, dirs in (
+    ("nologin", ("/sbin", "/usr/sbin", "/bin", "/usr/bin")),
+    ("false", ("/bin", "/usr/bin")), ("sync", ("/bin", "/usr/bin")),
+    ("shutdown", ("/sbin", "/usr/sbin")), ("halt", ("/sbin", "/usr/sbin")))
+    for d in dirs}
 WEAK_KEY_TYPES = {"ssh-dss"}          # DSA is deprecated/disabled in RHEL 9
 # Names apply will act on. Anything else is reported, never passed to usermod.
 SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@\\+-]*\$?")
@@ -58,6 +66,7 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@\\+-]*\$?")
 
 DISCOVER_SCRIPT = r"""
 set -u
+export LC_ALL=C          # dates and messages are parsed below
 now=$(date +%s)
 echo "===FACTS==="
 echo "hostname=$(hostname -f 2>/dev/null || hostname)"
@@ -65,22 +74,34 @@ echo "distro=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || echo u
 echo "now_epoch=$now"
 echo "login_user=${SUDO_USER:-$(id -un 2>/dev/null)}"
 
+# What could not be read ends up here, so that it is not mistaken for "clean".
+problems=""
+problem() { problems="$problems$1
+"; }
+[ "$(id -u)" = 0 ] || problem "not run as root: keys of other accounts are not visible"
+
 echo "===PASSWD==="
 getent passwd
 
+echo "===GROUPS==="
+getent group | awk -F: '{print $1 "|" $3 "|" $4}'
+
 echo "===SHADOW==="
-# name|status|max_days|last_change_days ; NEVER emit the hash
-getent shadow 2>/dev/null | while IFS=: read -r name pw lastchg mn mx rest; do
+# name|status|max_days|last_change_days|expires_day ; NEVER emit the hash
+shadow=$(getent shadow 2>/dev/null | while IFS=: read -r name pw lastchg mn mx warn inact expire rest; do
   case "$pw" in
     "")        st=empty ;;
     "!"*|"*"*) st=locked ;;
     *)         st=set ;;
   esac
-  echo "$name|$st|${mx:-}|${lastchg:-}"
-done
+  echo "$name|$st|${mx:-}|${lastchg:-}|${expire:-}"
+done)
+if [ -n "$shadow" ]; then printf '%s\n' "$shadow"
+else problem "shadow is not readable: password states are unknown"; fi
 
 echo "===LASTLOG==="
 # user|never | user|unknown | user|<days since last login>
+command -v lastlog >/dev/null 2>&1 || problem "lastlog is not installed: last logins are unknown"
 lastlog 2>/dev/null | tail -n +2 | while IFS= read -r line; do
   u=$(printf '%s' "$line" | awk '{print $1}')
   [ -z "$u" ] && continue
@@ -95,41 +116,85 @@ lastlog 2>/dev/null | tail -n +2 | while IFS= read -r line; do
 done
 
 echo "===SUDOERS==="
-for f in /etc/sudoers $(ls /etc/sudoers.d/* 2>/dev/null); do
-  [ -f "$f" ] || continue
-  grep -vE '^\s*(#|$|Defaults|@includedir|#includedir)' "$f" 2>/dev/null | while IFS= read -r e; do
-    [ -n "$e" ] && echo "$f|$e"
+# Follows includes the way sudo does. "#1001" is a rule for a UID, not a
+# comment. Of the Defaults only those that drop the password are of interest.
+seen=" "
+sudoers_file() {
+  case "$seen" in *" $1 "*) return ;; esac
+  seen="$seen$1 "
+  if [ ! -r "$1" ]; then problem "$1 is not readable"; return; fi
+  while IFS= read -r e; do
+    case "$e" in
+      "@includedir "*|"#includedir "*) sudoers_dir "${e#* }" ;;
+      "@include "*|"#include "*)
+        inc=${e#* }
+        case "$inc" in /*) ;; *) inc="$(dirname "$1")/$inc" ;; esac
+        sudoers_file "$inc" ;;
+      *) printf '%s|%s\n' "$1" "$e" ;;
+    esac
+  done <<EOF
+$(awk '{ sub(/\r$/, "") }
+       /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
+       { line = buf $0; buf = ""
+         gsub(/[ \t]+/, " ", line); sub(/^ /, "", line); sub(/ $/, "", line)
+         if (line ~ /^#[0-9]/ || line ~ /^[#@]include(dir)? /) print line
+         else if (line ~ /^(#|$)/) next
+         else if (line !~ /^Defaults/ || line ~ /!authenticate/) print line }' "$1" 2>/dev/null)
+EOF
+}
+sudoers_dir() {
+  [ -d "$1" ] || return
+  if [ ! -r "$1" ] || [ ! -x "$1" ]; then problem "$1 is not readable"; return; fi
+  for f in "$1"/*; do
+    case "${f##*/}" in *.*|*"~") continue ;; esac     # sudo skips these too
+    [ -f "$f" ] && sudoers_file "$f"
   done
-done
-
-echo "===WHEEL==="
-getent group wheel sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n' | sed '/^$/d' | sort -u
+}
+if [ -e /etc/sudoers ]; then sudoers_file /etc/sudoers; else sudoers_dir /etc/sudoers.d; fi
 
 echo "===KEYS==="
-getent passwd | while IFS=: read -r name pw uid gid gecos home shell; do
-  { [ "$uid" -ge 1000 ] 2>/dev/null || [ "$uid" = 0 ]; } || continue
+# user|type|comment ; the key itself is not emitted
+while IFS=: read -r name pw uid gid gecos home shell; do
+  [ -n "$home" ] || continue
   for kf in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
     [ -f "$kf" ] || continue
-    while IFS= read -r kl; do
-      case "$kl" in ""|\#*) continue ;; esac
-      typ=$(printf '%s' "$kl" | awk '{for(i=1;i<=NF;i++) if($i ~ /^(ssh-|ecdsa-|sk-)/){print $i; exit}}')
-      cmt=$(printf '%s' "$kl" | awk '{print $NF}')
-      [ -n "$typ" ] && echo "$name|$typ|$cmt"
-    done < "$kf"
+    if [ ! -r "$kf" ]; then problem "$kf is not readable"; continue; fi
+    KEYS_OF=$name awk '
+      { sub(/\r$/, "") }
+      /^[ \t]*(#|$)/ { next }
+      { for (i = 1; i < NF; i++)
+          if ($i ~ /^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+$/ && $(i + 1) ~ /^AAAA/) {
+            c = ""
+            for (j = i + 2; j <= NF; j++) c = c (c == "" ? "" : " ") $j
+            print ENVIRON["KEYS_OF"] "|" $i "|" c
+            next } }' "$kf"
   done
-done
+done <<EOF
+$(getent passwd)
+EOF
+
+echo "===PROBLEMS==="
+printf '%s' "$problems"
 echo "===END==="
 """
 
 
 def build_lock_script(users, expire):
+    """Print user|lock result|expire result for every account.
+
+    An account that could not be locked is left as it was, so it is not expired
+    either.
+    """
     lines = ["set -u", 'echo "===LOCK==="']
     for u in users:
         q = _shquote(u)
-        lines.append("if usermod -L %s 2>/dev/null; then st=ok; else st=fail; fi" % q)
+        lines.append("lock=fail; expire=-")
+        lines.append("if usermod -L %s 2>/dev/null; then lock=ok; fi" % q)
         if expire:
-            lines.append("chage -E 1 %s >/dev/null 2>&1 || true" % q)
-        lines.append('printf "%%s|%%s\\n" %s "$st"' % q)
+            lines.append('if [ "$lock" = ok ]; then '
+                         "if chage -E 1 %s >/dev/null 2>&1; then expire=ok; "
+                         "else expire=fail; fi; fi" % q)
+        lines.append('printf "%%s|%%s|%%s\\n" %s "$lock" "$expire"' % q)
     lines.append('echo "===END==="')
     return "\n".join(lines) + "\n"
 
@@ -152,9 +217,8 @@ def split_sections(stdout):
         s = line.strip()
         m = re.match(r"^===([A-Z]+)===$", s)
         if m:
-            cur = None if m.group(1) == "END" else m.group(1)
-            if cur:
-                out.setdefault(cur, [])
+            cur = m.group(1)
+            out.setdefault(cur, [])
             continue
         if cur is not None:
             out[cur].append(line)
@@ -190,12 +254,13 @@ def parse_shadow(lines):
     out = {}
     for line in lines:
         parts = line.split("|")
-        if len(parts) != 4:
+        if len(parts) not in (4, 5):
             continue
-        name, status, mx, lastchg = parts
+        name, status, mx, lastchg = parts[:4]
         out[name] = {"pw_status": status,
                      "max_days": _int(mx),
-                     "last_change_days": _int(lastchg)}
+                     "last_change_days": _int(lastchg),
+                     "expires_day": _int(parts[4]) if len(parts) == 5 else None}
     return out
 
 
@@ -222,9 +287,75 @@ def parse_sudoers(lines):
         if "|" not in line:
             continue
         src, entry = line.split("|", 1)
-        out.append({"source": src, "entry": entry.strip(),
-                    "nopasswd": "NOPASSWD" in entry.upper()})
+        entry = entry.strip()
+        out.append({"source": src, "entry": entry,
+                    "nopasswd": "NOPASSWD" in entry.upper()
+                    or bool(re.match(r"Defaults.*!\s*authenticate", entry))})
     return out
+
+
+def parse_groups(lines):
+    """name|gid|member,member -> {name: {"gid": ..., "members": [...]}}"""
+    out = {}
+    for line in lines:
+        parts = line.split("|")
+        if len(parts) == 3:
+            out[parts[0]] = {"gid": _int(parts[1]),
+                             "members": [m for m in parts[2].split(",") if m]}
+    return out
+
+
+def sudo_accounts(sudoers, passwd, groups):
+    """Names of the local accounts that a sudoers rule names.
+
+    Understands lists, groups (also as primary group), UIDs, User_Alias, ALL and
+    negation. It does not weigh what a rule allows, or on which host.
+    """
+    aliases, rules = {}, []
+    for s in sudoers:
+        entry = re.sub(r"\s*,\s*", ",", s["entry"])
+        if re.match(r"Defaults|(Runas|Host|Cmnd|Cmd)_Alias\b", entry):
+            continue
+        m = re.match(r"User_Alias\s+(.*)", entry)
+        if m:
+            for part in re.split(r"\s*:\s*(?=[A-Z][A-Z0-9_]*\s*=)", m.group(1)):
+                name, _, members = part.partition("=")
+                aliases[name.strip()] = members.strip()
+        elif "=" in entry:
+            rules.append(re.sub(r"!\s+", "!", entry))
+
+    def members(users, active=()):
+        found = set()
+        for item in re.findall(r'(?:[^,\\"]|\\.|"[^"]*")+', users):
+            item = item.strip()
+            negated = item.startswith("!")
+            item = item.lstrip("! ").replace('"', "")
+            item = re.sub(r"\\(.)", r"\1", item)
+            if item == "ALL":
+                names = set(passwd)
+            elif item in aliases and item not in active:
+                names = members(aliases[item], active + (item,))
+            elif item.startswith("%"):
+                ref = item[1:]
+                gid = (_int(ref[1:]) if ref.startswith("#")
+                       else groups.get(ref, {}).get("gid"))
+                names = {n for g in groups.values() if gid is not None and g["gid"] == gid
+                         for n in g["members"]}
+                names |= {n for n, p in passwd.items() if gid is not None and p["gid"] == gid}
+            elif item.startswith("#"):
+                names = {n for n, p in passwd.items() if p["uid"] == _int(item[1:])}
+            else:
+                names = {item}
+            found = found - names if negated else found | names
+        return found
+
+    capable = set()
+    for rule in rules:
+        # The user list ends at the first space that is not quoted or escaped.
+        m = re.match(r'(?:[^\s\\"]|\\.|"[^"]*")+', rule)
+        if m:
+            capable |= members(m.group(0))
+    return capable & set(passwd)
 
 
 def parse_keys(lines):
@@ -263,11 +394,15 @@ def account_flags(acc):
     flags = []
     if acc["pw_status"] == "empty":
         flags.append("empty password")
-    if (acc["max_days"] in (None, 99999) or (acc["max_days"] or 0) < 0) \
+    if acc["pw_status"] == "unknown" and acc["is_login"]:
+        flags.append("password state unknown")
+    elif (acc["max_days"] in (None, 99999) or (acc["max_days"] or 0) < 0) \
             and acc["is_login"]:
         flags.append("password never expires")
     if acc["is_login"] and acc["pw_status"] == "locked":
         flags.append("login shell but password locked")
+    if acc["expired"]:
+        flags.append("account expired")
     if acc["last_login"]["never"] and acc["is_login"] and acc["uid"] >= LOGIN_UID_MIN:
         flags.append("never logged in")
     if not SAFE_NAME.fullmatch(acc["name"]):
@@ -275,14 +410,13 @@ def account_flags(acc):
     return flags
 
 
-def build_accounts(sections, service_user, protect, stale_days):
+def build_accounts(sections, service_user, protect, stale_days, today=None):
     passwd = parse_passwd(sections.get("PASSWD", []))
     shadow = parse_shadow(sections.get("SHADOW", []))
     lastlog = parse_lastlog(sections.get("LASTLOG", []))
-    wheel = set(l.strip() for l in sections.get("WHEEL", []) if l.strip())
     sudoers = parse_sudoers(sections.get("SUDOERS", []))
-    sudo_named = {re.split(r"\s+", s["entry"])[0] for s in sudoers
-                  if s["entry"] and not s["entry"].startswith("%")}
+    sudo_capable = sudo_accounts(sudoers, passwd,
+                                 parse_groups(sections.get("GROUPS", [])))
 
     accounts = []
     for name, p in passwd.items():
@@ -296,8 +430,11 @@ def build_accounts(sections, service_user, protect, stale_days):
             "last_change_days": sh.get("last_change_days"),
             "last_login": ll,
             "is_login": is_login_shell(p["shell"]),
-            "sudo_capable": name in wheel or name in sudo_named,
+            "sudo_capable": name in sudo_capable,
         }
+        expires = sh.get("expires_day")
+        acc["expired"] = (expires is not None and expires >= 0
+                          and today is not None and expires <= today)
         acc["protected"] = is_protected(name, p["uid"], service_user, protect)
         acc["flags"] = account_flags(acc)
         acc["stale"] = bool(
@@ -305,7 +442,9 @@ def build_accounts(sections, service_user, protect, stale_days):
             and not acc["protected"]
             and SAFE_NAME.fullmatch(name)
             and ll.get("known") and ll.get("days") is not None
-            and ll["days"] > stale_days)
+            and ll["days"] > stale_days
+            # nothing is left to do for an account that is locked and expired
+            and not (acc["pw_status"] == "locked" and acc["expired"]))
         accounts.append(acc)
     accounts.sort(key=lambda a: a["uid"])
     return accounts, sudoers
@@ -332,35 +471,56 @@ def fleet_checks(accounts):
 # Host records / plan
 # ---------------------------------------------------------------------------
 
+def issue_rows(sudoers, checks):
+    """The findings on the Issues sheet: (issue, detail, high severity)."""
+    rows = []
+    if checks.get("duplicate_uid0"):
+        rows.append(("duplicate UID 0", ", ".join(checks["duplicate_uid0"]), True))
+    for uid, names in checks.get("duplicate_uids", {}).items():
+        rows.append(("duplicate UID %s" % uid, ", ".join(names), False))
+    if checks.get("empty_passwords"):
+        rows.append(("empty password", ", ".join(checks["empty_passwords"]), True))
+    for s in sudoers:
+        if s["entry"].startswith("Defaults") and s["nopasswd"]:
+            rows.append(("sudo without a password by default",
+                         "%s: %s" % (s["source"], s["entry"]), True))
+    return rows
+
+
 def host_record(res, service_user, protect, stale_days):
     if not res.ok:
         return {"host": res.host, "reachable": False, "error": res.error,
                 "facts": {}, "accounts": [], "sudoers": [], "keys": [],
-                "checks": {}, "candidates": [],
+                "checks": {}, "candidates": [], "problems": [],
                 "counts": {"accounts": 0, "stale": 0, "issues": 0}}
     sec = split_sections(res.stdout)
     facts = parse_facts(sec.get("FACTS", []))
     # The account this very session logged in as, whatever -u or the plan says.
     protect = set(protect) | {facts["login_user"]} if facts.get("login_user") \
         else set(protect)
-    accounts, sudoers = build_accounts(sec, service_user, protect, stale_days)
+    epoch = _int(facts.get("now_epoch"))
+    accounts, sudoers = build_accounts(sec, service_user, protect, stale_days,
+                                       None if epoch is None else epoch // 86400)
     keys = parse_keys(sec.get("KEYS", []))
     checks = fleet_checks(accounts)
     candidates = [{"user": a["name"], "uid": a["uid"],
                    "last_login_days": a["last_login"]["days"],
-                   "action": "lock_account"}
+                   # with a locked password only --expire has something to do
+                   "action": ("expire_account" if a["pw_status"] == "locked"
+                              else "lock_account")}
                   for a in accounts if a["stale"]]
-    issues = (len(checks["duplicate_uid0"]) + len(checks["duplicate_uids"])
-              + len(checks["empty_passwords"])
-              + sum(1 for a in accounts if a["flags"]))
+    problems = [p.strip() for p in sec.get("PROBLEMS", []) if p.strip()]
+    if "END" not in sec:
+        problems.append("the collection was cut off before its end")
     return {
         "host": res.host,
         "hostname": facts.get("hostname", res.host),
         "reachable": True, "error": None, "facts": facts,
         "accounts": accounts, "sudoers": sudoers, "keys": keys,
-        "checks": checks, "candidates": candidates,
+        "checks": checks, "candidates": candidates, "problems": problems,
         "counts": {"accounts": len(accounts), "stale": len(candidates),
-                   "issues": issues,
+                   "issues": len(issue_rows(sudoers, checks)),
+                   "flagged": sum(1 for a in accounts if a["flags"]),
                    "weak_keys": sum(1 for k in keys if k["weak"])},
     }
 
@@ -382,6 +542,7 @@ def build_plan(records, stale_days, service_user, protect):
             "hosts_total": len(records),
             "hosts_reachable": len(ok),
             "hosts_failed": len(records) - len(ok),
+            "hosts_incomplete": sum(1 for r in ok if r["problems"]),
             "accounts_total": sum(r["counts"]["accounts"] for r in ok),
             "stale_candidates": sum(r["counts"]["stale"] for r in ok),
             "issues": sum(r["counts"]["issues"] for r in ok),
@@ -391,7 +552,22 @@ def build_plan(records, stale_days, service_user, protect):
     }
 
 
+def make_private(path):
+    """Create `path` for the owner only, or take the others' rights away.
+
+    The files name accounts without a password and who may use sudo. Devices such
+    as /dev/stdout are left alone.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def write_plan(path, plan):
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(plan, fh, indent=2)
         fh.write("\n")
@@ -405,6 +581,9 @@ def load_plan(path):
         raise ValueError("%s is not valid JSON: %s" % (path, e))
     if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
         raise ValueError("not a %s file: %s" % (PLAN_SCHEMA, path))
+    if not isinstance(plan.get("hosts"), list) or not all(
+            isinstance(h, dict) and h.get("host") for h in plan["hosts"]):
+        raise ValueError("%s is not a complete plan: no host list" % path)
     return plan
 
 
@@ -422,7 +601,7 @@ GOOD = "70AD47"
 def write_report(path, plan):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from xlsx_safe import guard, safe_sheet_name, sweep, verify
+    from xlsx_safe import clean, guard, safe_sheet_name, sweep, verify
 
     wb = Workbook()
     used = set()
@@ -438,20 +617,39 @@ def write_report(path, plan):
             c.alignment = Alignment(vertical="top", wrap_text=True)
         ws.freeze_panes = "A2"
 
+    def row(ws, values):
+        ws.append([clean(v) for v in values])
+        for c in ws[ws.max_row]:
+            guard(c)
+
+    def alarm(ws, color=HIGH):
+        for c in ws[ws.max_row]:
+            c.fill = PatternFill("solid", fgColor=color)
+            c.font = Font(color="FFFFFF")
+
+    # Hosts are named as in the host list: what a machine calls itself may be
+    # empty, or the same on two machines.
     hosts = plan["hosts"]
     ok = [h for h in hosts if h["reachable"]]
 
     ws = wb.active
     ws.title = safe_sheet_name("Summary", used)
-    header(ws, ["Host", "Distro", "Accounts", "Stale", "Issues", "Weak keys"])
+    header(ws, ["Host", "Reported name", "Distro", "Accounts", "Stale", "Issues",
+                "Flagged accounts", "Weak keys", "State"])
     for h in sorted(ok, key=lambda x: (-x["counts"]["stale"], -x["counts"]["issues"])):
-        ws.append([h["hostname"], h["facts"].get("distro", ""),
-                   h["counts"]["accounts"], h["counts"]["stale"],
-                   h["counts"]["issues"], h["counts"].get("weak_keys", 0)])
-        for c in ws[ws.max_row]:
-            guard(c)
-        if h["counts"]["stale"]:
-            ws.cell(ws.max_row, 4).fill = PatternFill("solid", fgColor=LOW)
+        n = h["counts"]
+        row(ws, [h["host"], h["hostname"], h["facts"].get("distro", ""),
+                 n["accounts"], n["stale"], n["issues"], n.get("flagged"),
+                 n.get("weak_keys", 0),
+                 "incomplete" if h.get("problems") else "complete"])
+        if n["stale"]:
+            ws.cell(ws.max_row, 5).fill = PatternFill("solid", fgColor=LOW)
+        if h.get("problems"):
+            ws.cell(ws.max_row, 9).fill = PatternFill("solid", fgColor=LOW)
+    for h in hosts:
+        if not h["reachable"]:
+            row(ws, [h["host"], "", "", "", "", "", "", "", "failed"])
+            alarm(ws)
 
     ws = sheet("Accounts")
     header(ws, ["Host", "User", "UID", "Shell", "Pw status", "Never expires",
@@ -462,12 +660,10 @@ def write_report(path, plan):
             ll_disp = ("never" if ll["never"] else
                        "unknown" if not ll["known"] else ll["days"])
             never_exp = "yes" if "password never expires" in a["flags"] else ""
-            ws.append([h["hostname"], a["name"], a["uid"], a["shell"],
+            row(ws, [h["host"], a["name"], a["uid"], a["shell"],
                        a["pw_status"], never_exp, ll_disp,
                        "yes" if a["sudo_capable"] else "",
                        "; ".join(a["flags"])])
-            for c in ws[ws.max_row]:
-                guard(c)
             if a["stale"]:
                 ws.cell(ws.max_row, 2).fill = PatternFill("solid", fgColor=LOW)
             if "empty password" in a["flags"]:
@@ -479,20 +675,16 @@ def write_report(path, plan):
     header(ws, ["Host", "User", "UID", "Last login (days)", "Action"])
     for h in ok:
         for c in h["candidates"]:
-            ws.append([h["hostname"], c["user"], c["uid"],
+            row(ws, [h["host"], c["user"], c["uid"],
                        c["last_login_days"], c["action"]])
-            for cell in ws[ws.max_row]:
-                guard(cell)
             ws.cell(ws.max_row, 2).fill = PatternFill("solid", fgColor=LOW)
 
     ws = sheet("Sudoers")
     header(ws, ["Host", "Source", "Entry", "NOPASSWD"])
     for h in ok:
         for s in h["sudoers"]:
-            ws.append([h["hostname"], s["source"], s["entry"],
+            row(ws, [h["host"], s["source"], s["entry"],
                        "yes" if s["nopasswd"] else ""])
-            for cell in ws[ws.max_row]:
-                guard(cell)
             if s["nopasswd"]:
                 ws.cell(ws.max_row, 4).fill = PatternFill("solid", fgColor=MED)
                 ws.cell(ws.max_row, 4).font = Font(color="FFFFFF")
@@ -501,10 +693,8 @@ def write_report(path, plan):
     header(ws, ["Host", "User", "Key type", "Comment", "Weak"])
     for h in ok:
         for k in h["keys"]:
-            ws.append([h["hostname"], k["user"], k["type"], k["comment"],
+            row(ws, [h["host"], k["user"], k["type"], k["comment"],
                        "yes" if k["weak"] else ""])
-            for cell in ws[ws.max_row]:
-                guard(cell)
             if k["weak"]:
                 cell = ws.cell(ws.max_row, 5)
                 cell.fill = PatternFill("solid", fgColor=HIGH)
@@ -513,31 +703,18 @@ def write_report(path, plan):
     ws = sheet("Issues")
     header(ws, ["Host", "Issue", "Detail"])
     for h in ok:
-        ch = h["checks"]
-        if ch.get("duplicate_uid0"):
-            ws.append([h["hostname"], "duplicate UID 0",
-                       ", ".join(ch["duplicate_uid0"])])
-            _paint_issue(ws, PatternFill, Font, HIGH)
-        for uid, names in ch.get("duplicate_uids", {}).items():
-            ws.append([h["hostname"], "duplicate UID %s" % uid, ", ".join(names)])
-            _paint_issue(ws, PatternFill, Font, MED)
-        if ch.get("empty_passwords"):
-            ws.append([h["hostname"], "empty password",
-                       ", ".join(ch["empty_passwords"])])
-            _paint_issue(ws, PatternFill, Font, HIGH)
-    for row in ws.iter_rows(min_row=2):
-        for c in row:
-            guard(c)
+        for issue, detail, high in issue_rows(h["sudoers"], h["checks"]):
+            row(ws, [h["host"], issue, detail])
+            alarm(ws, HIGH if high else MED)
 
     ws = sheet("Errors")
     header(ws, ["Host", "Error"])
     for h in hosts:
         if not h["reachable"]:
-            ws.append([h["host"], h.get("error") or "unreachable"])
-            for c in ws[ws.max_row]:
-                guard(c)
-                c.fill = PatternFill("solid", fgColor=HIGH)
-                c.font = Font(color="FFFFFF")
+            row(ws, [h["host"], h.get("error") or "unreachable"])
+            alarm(ws)
+        for p in h.get("problems") or []:
+            row(ws, [h["host"], "incomplete: %s" % p])
 
     ws = sheet("About")
     s = plan["summary"]
@@ -551,6 +728,7 @@ def write_report(path, plan):
         ("Extra protected", ", ".join(o.get("protect", []))),
         ("Hosts total", s["hosts_total"]),
         ("Hosts reachable", s["hosts_reachable"]),
+        ("Hosts read only in part", s.get("hosts_incomplete", "")),
         ("Accounts", s["accounts_total"]),
         ("Stale candidates", s["stale_candidates"]),
         ("Issues", s["issues"]),
@@ -561,8 +739,7 @@ def write_report(path, plan):
                  "account, and --protect names."),
     ]
     for k, v in about:
-        ws.append([k, v])
-        guard(ws.cell(ws.max_row, 2))
+        row(ws, [k, v])
     ws.column_dimensions["A"].width = 26
     ws.column_dimensions["B"].width = 74
 
@@ -573,6 +750,7 @@ def write_report(path, plan):
                     w.column_dimensions[col].width or 0, 14)
 
     swept = sweep(wb)
+    make_private(path)
     wb.save(path)
     bad = verify(path)
     if bad:
@@ -580,23 +758,25 @@ def write_report(path, plan):
     return swept
 
 
-def _paint_issue(ws, PatternFill, Font, color):
-    for c in ws[ws.max_row]:
-        c.fill = PatternFill("solid", fgColor=color)
-        c.font = Font(color="FFFFFF")
-
-
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def printable(msg):
+    """Names and errors come from remote machines, so anything that could drive
+    the terminal is shown as an escape instead."""
+    return "".join(c if c.isprintable() or c == "\n"
+                   else c.encode("unicode_escape").decode() for c in str(msg))
+
+
 def say(msg):
-    print(msg, file=sys.stderr, flush=True)
+    print(printable(msg).encode("utf-8", "backslashreplace").decode(),
+          file=sys.stderr, flush=True)
 
 
 def do_discover(hosts, cfg, args):
     protect = set(args.protect or [])
-    say("linux-users %s [build %s] — discover, %d host(s), stale>%dd"
+    say("linux-users %s [build %s]: discover, %d host(s), stale>%dd"
         % (__version__, BUILD, len(hosts), args.stale_days))
     records = []
     for res in run_fleet(hosts, DISCOVER_SCRIPT, cfg, workers=args.workers):
@@ -604,8 +784,10 @@ def do_discover(hosts, cfg, args):
         records.append(rec)
         if rec["reachable"]:
             say("  %-40s %3d accounts  %d stale  %d issues"
-                % (rec["hostname"], rec["counts"]["accounts"],
+                % (res.host, rec["counts"]["accounts"],
                    rec["counts"]["stale"], rec["counts"]["issues"]))
+            for p in rec["problems"]:
+                say("    incomplete: %s" % p)
         else:
             say("  %-40s FAILED: %s" % (res.host, rec["error"]))
     records.sort(key=lambda r: (not r["reachable"], -r["counts"]["stale"]))
@@ -625,92 +807,114 @@ def _confirm(prompt, force):
     if force:
         return True
     try:
-        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+        return input(printable(prompt) + " [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
 
 def do_apply(plan, hosts, cfg, args):
-    protect = set(plan.get("options", {}).get("protect", [])) | set(args.protect or [])
-    service_user = plan.get("options", {}).get("service_user") or args.user
+    options = plan.get("options", {})
+    protect = set(options.get("protect", [])) | set(args.protect or [])
+    service_user = options.get("service_user") or args.user
     if args.user:
         protect.add(args.user)
-    stale_days = plan.get("options", {}).get("stale_days", args.stale_days)
-    say("linux-users %s [build %s] — apply%s (lock%s)"
-        % (__version__, BUILD, "", ", expire" if args.expire else ""))
+    stale_days = args.stale_days or options.get("stale_days") or STALE_DAYS_DEFAULT
+    say("linux-users %s [build %s]: apply (lock%s), stale>%dd"
+        % (__version__, BUILD, ", expire" if args.expire else "", stale_days))
     by_label = {host_label(h): h for h in hosts}
-    plan_by_host = {h["host"]: h for h in plan["hosts"] if h["reachable"]}
     results = []
-    for host_target, prec in plan_by_host.items():
-        planned = {c["user"] for c in prec["candidates"]}
-        if not planned:
-            continue
-        host = by_label.get(host_target)
-        if host is None:
-            # -H is the boundary: never connect to a host only the plan names.
-            results.append({"host": host_target, "reachable": None,
-                            "error": "not in the -H host list",
-                            "locked": [], "skipped": sorted(planned),
-                            "status": "not_in_hosts"})
-            say("  %-40s skipped: not in the -H host list" % host_target)
-            continue
-        host_protect = protect | ({host["user"]} if host.get("user") else set())
-        # RE-VALIDATE: re-run discover, recompute live stale set
-        live = run_one(host, DISCOVER_SCRIPT, cfg)
-        rec = host_record(live, service_user, host_protect, stale_days)
-        if not rec["reachable"]:
-            results.append({"host": host_target, "reachable": False,
-                            "error": rec["error"], "locked": [], "skipped": []})
-            say("  %-40s FAILED re-validation: %s" % (host_target, rec["error"]))
-            continue
-        live_stale = {c["user"] for c in rec["candidates"]}
-        # extra safety: never act on a protected name even if it slipped through
-        eligible = sorted(u for u in (planned & live_stale)
-                          if not is_protected(
-                              u, _uid_of(rec, u), service_user, host_protect))
-        drifted = sorted(planned - live_stale)   # logged in since discover, etc.
-        if not eligible:
-            say("  %-40s nothing still eligible (%d drifted)"
-                % (host_target, len(drifted)))
-            results.append({"host": host_target, "reachable": True,
-                            "locked": [], "skipped": drifted,
-                            "status": "no_action"})
-            continue
-        # usermod -L locks the password only. A key in authorized_keys keeps
-        # working unless the account is also expired, so never hide that.
-        with_keys = [] if args.expire else sorted(
-            {k["user"] for k in rec["keys"]} & set(eligible))
-        if with_keys:
-            say("  %s: SSH keys stay valid without --expire for: %s"
-                % (rec["hostname"], ", ".join(with_keys)))
-        prompt = ("  Lock%s %d account(s) on %s: %s?"
-                  % ("/expire" if args.expire else "", len(eligible),
-                     rec["hostname"], ", ".join(eligible)))
-        if not _confirm(prompt, args.force):
-            results.append({"host": host_target, "reachable": True,
-                            "locked": [], "skipped": eligible,
-                            "status": "skipped"})
-            say("    skipped")
-            continue
-        out = run_one(host, build_lock_script(eligible, args.expire), cfg)
-        locked, failed = _parse_lock(out)
-        unknown = [u for u in eligible if u not in locked and u not in failed]
-        status = ("error" if not out.ok or unknown
-                  else "partial" if failed else "applied")
-        results.append({"host": host_target, "reachable": True,
-                        "locked": locked, "failed": failed, "unknown": unknown,
-                        "ssh_keys_still_valid": [u for u in with_keys
-                                                 if u in locked],
-                        "error": out.error, "skipped": drifted,
-                        "status": status})
-        say("    locked %d, failed %d, drifted %d"
-            % (len(locked), len(failed), len(drifted)))
-        if status == "error":
-            say("    ERROR: %s; state unknown for: %s"
-                % (out.error or "incomplete output", ", ".join(unknown) or "none"))
-    _write_results(args.results, plan, results)
-    _summarize(results)
+    try:
+        for prec in plan["hosts"]:
+            planned = {c["user"]: c.get("action") for c in prec.get("candidates", [])}
+            if not prec.get("reachable") or not planned:
+                continue
+            entry = {"host": prec["host"], "reachable": None, "error": None,
+                     "locked": [], "expired": [], "failed": [], "expire_failed": [],
+                     "unknown": [], "already_locked": [], "declined": [],
+                     "drifted": [], "skipped": sorted(planned),
+                     "status": "interrupted"}
+            results.append(entry)
+            _apply_host(entry, by_label.get(prec["host"]), set(planned), cfg, args,
+                        service_user, protect, stale_days,
+                        lambda: _write_results(args.results, plan, results))
+            # After every host, so that an interruption loses nothing.
+            _write_results(args.results, plan, results)
+    finally:
+        _write_results(args.results, plan, results)
+        say("Results: %s" % args.results)
+        _summarize(results)
     return results
+
+
+def _apply_host(entry, host, planned, cfg, args, service_user, protect, stale_days,
+                save):
+    """Re-validate one host, confirm, lock. Fills in `entry`."""
+    label = entry["host"]
+    if host is None:
+        # -H is the boundary: never connect to a host only the plan names.
+        entry.update(error="not in the -H host list", status="not_in_hosts")
+        say("  %-40s skipped: not in the -H host list" % label)
+        return
+    host_protect = protect | ({host["user"]} if host.get("user") else set())
+    # RE-VALIDATE: re-run discover, recompute live stale set
+    res = run_one(host, DISCOVER_SCRIPT, cfg)
+    rec = host_record(res, service_user, host_protect, stale_days)
+    entry["reachable"] = rec["reachable"]
+    if not rec["reachable"] or "END" not in split_sections(res.stdout):
+        entry.update(error=rec["error"] or "the collection was cut off", status="error")
+        say("  %-40s FAILED re-validation: %s" % (label, entry["error"]))
+        return
+    live = {c["user"]: c["action"] for c in rec["candidates"]}
+    # extra safety: never act on a protected name even if it slipped through
+    still = sorted(n for n in planned & set(live)
+                   if not is_protected(n, _uid_of(rec, n), service_user, host_protect))
+    entry["drifted"] = sorted(planned - set(live))   # logged in since discover, etc.
+    entry["already_locked"] = [] if args.expire else [
+        n for n in still if live[n] == "expire_account"]
+    eligible = [n for n in still if n not in entry["already_locked"]]
+    entry["skipped"] = entry["drifted"]
+    # usermod -L locks the password only. A key in authorized_keys keeps
+    # working unless the account is also expired, so never hide that.
+    with_keys = [] if args.expire else sorted({k["user"] for k in rec["keys"]} & set(still))
+    entry["ssh_keys_still_valid"] = [n for n in with_keys if n in entry["already_locked"]]
+    if with_keys:
+        say("  %s: SSH keys stay valid without --expire for: %s"
+            % (label, ", ".join(with_keys)))
+    if not eligible:
+        say("  %-40s nothing to do (%d drifted, %d already locked)"
+            % (label, len(entry["drifted"]), len(entry["already_locked"])))
+        entry["status"] = "no_action"
+        return
+    name = "" if rec["hostname"] == host["target"] else " (calls itself %s)" % rec["hostname"]
+    prompt = ("  Lock%s %d account(s) on %s%s: %s?"
+              % ("/expire" if args.expire else "", len(eligible), label, name,
+                 ", ".join(eligible)))
+    entry["skipped"] = sorted(entry["drifted"] + eligible)
+    if not _confirm(prompt, args.force):
+        entry.update(declined=eligible, status="skipped")
+        say("    skipped")
+        return
+    # Written before the change: if this run dies now, their state is not known.
+    entry.update(unknown=eligible, skipped=entry["drifted"])
+    save()
+    out = run_one(host, build_lock_script(eligible, args.expire), cfg)
+    locked, failed, expire_failed = _parse_lock(out)
+    unknown = [n for n in eligible if n not in locked and n not in failed]
+    entry.update(
+        locked=locked, failed=failed, expire_failed=expire_failed, unknown=unknown,
+        expired=[n for n in locked if n not in expire_failed] if args.expire else [],
+        ssh_keys_still_valid=sorted(n for n in with_keys
+                                    if n in locked + entry["already_locked"]),
+        error=out.error,
+        status=("error" if not out.ok or unknown
+                else "partial" if failed or expire_failed else "applied"))
+    say("    locked %d, failed %d, drifted %d"
+        % (len(locked), len(failed), len(entry["drifted"])))
+    if expire_failed:
+        say("    ERROR: locked but NOT expired: %s" % ", ".join(expire_failed))
+    if entry["status"] == "error":
+        say("    ERROR: %s; state unknown for: %s"
+            % (out.error or "incomplete output", ", ".join(unknown) or "none"))
 
 
 def _uid_of(rec, name):
@@ -723,12 +927,15 @@ def _uid_of(rec, name):
 def _parse_lock(res):
     # Parse whatever arrived even when the run failed: accounts reported before
     # a dropped connection really are locked.
-    locked, failed = [], []
+    locked, failed, expire_failed = [], [], []
     for line in split_sections(res.stdout).get("LOCK", []):
-        if "|" in line:
-            u, st = line.rsplit("|", 1)
-            (locked if st.strip() == "ok" else failed).append(u)
-    return locked, failed
+        parts = line.rsplit("|", 2)
+        if len(parts) == 3:
+            name, lock, expire = parts
+            (locked if lock == "ok" else failed).append(name)
+            if expire.strip() == "fail":
+                expire_failed.append(name)
+    return locked, failed, expire_failed
 
 
 def _write_results(path, plan, results):
@@ -738,18 +945,24 @@ def _write_results(path, plan, results):
            "plan": {"generated": plan.get("generated"),
                     "generator": plan.get("generator")},
            "hosts": results}
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
-    say("Results: %s" % path)
+
+
+# Statuses that mean the plan was not carried out as asked.
+FAILED = ("error", "partial", "interrupted")
 
 
 def _summarize(results):
     locked = sum(len(r.get("locked", [])) for r in results)
-    failed = sum(len(r.get("failed", [])) + len(r.get("unknown", []))
+    failed = sum(len(r["failed"]) + len(r["expire_failed"]) + len(r["unknown"])
                  for r in results)
+    hosts = sum(1 for r in results if r["status"] in FAILED)
     skipped = sum(len(r.get("skipped", [])) for r in results)
-    say("\nLocked: %d  failed or unknown: %d  skipped/drifted: %d" % (locked, failed, skipped))
+    say("\nLocked: %d  failed or unknown: %d  skipped/drifted: %d  hosts with errors: %d"
+        % (locked, failed, skipped, hosts))
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +979,13 @@ def build_cfg(args):
         connect_timeout=args.connect_timeout, cmd_timeout=args.cmd_timeout)
     cfg.resolve_passwords()
     return cfg
+
+
+def _positive(text):
+    value = _int(text)
+    if value is None or value < 1:
+        raise argparse.ArgumentTypeError("%r is not a whole number above 0" % text)
+    return value
 
 
 def _add_conn_args(ap):
@@ -785,8 +1005,6 @@ def _add_conn_args(ap):
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--protect", action="append", default=[], metavar="NAME",
                     help="account name to never touch (repeatable)")
-    ap.add_argument("--stale-days", type=int, default=STALE_DAYS_DEFAULT,
-                    help="last-login age that makes an account stale (default 90)")
 
 
 def main(argv=None):
@@ -799,12 +1017,17 @@ def main(argv=None):
 
     d = sub.add_parser("discover", help="audit accounts, write plan + report")
     _add_conn_args(d)
+    d.add_argument("--stale-days", type=_positive, default=STALE_DAYS_DEFAULT,
+                   help="last-login age that makes an account stale (default 90)")
     d.add_argument("--plan", default="users_plan.json")
     d.add_argument("-o", "--output", default="users_report.xlsx")
 
     a = sub.add_parser("apply", help="lock/expire stale accounts from a plan")
     _add_conn_args(a)
     a.add_argument("--plan", required=True)
+    a.add_argument("--stale-days", type=_positive,
+                   help="another limit than the plan was made with; it only narrows "
+                        "the planned accounts, never adds one")
     a.add_argument("--expire", action="store_true",
                    help="also set account expiry (chage -E), not just lock")
     a.add_argument("--results", default="users_results.json")
@@ -817,31 +1040,33 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
 
-    if args.cmd == "report":
-        try:
+    try:
+        if args.cmd == "report":
             plan = load_plan(args.plan)
-        except ValueError as e:
-            say("error: %s" % e)
-            return 2
-        write_report(args.output, plan)
-        say("Report: %s" % args.output)
-        return 0
+            try:
+                write_report(args.output, plan)
+            except (KeyError, TypeError, AttributeError) as e:
+                raise ValueError("%s is not a complete plan: %r" % (args.plan, e))
+            say("Report: %s" % args.output)
+            return EXIT_OK
 
-    hosts = parse_hosts(args.hosts) if getattr(args, "hosts", None) else []
-    if not hosts:
-        ap.error("no hosts: pass -H/--hosts FILE")
-    cfg = build_cfg(args)
-
-    if args.cmd == "discover":
-        do_discover(hosts, cfg, args)
-    elif args.cmd == "apply":
-        try:
-            plan = load_plan(args.plan)
-        except ValueError as e:
-            say("error: %s" % e)
-            return 2
-        do_apply(plan, hosts, cfg, args)
-    return 0
+        plan = load_plan(args.plan) if args.cmd == "apply" else None
+        hosts = parse_hosts(args.hosts) if args.hosts else []
+        if not hosts:
+            ap.error("no hosts: pass -H/--hosts FILE")
+        cfg = build_cfg(args)
+        if args.cmd == "discover":
+            s = do_discover(hosts, cfg, args)["summary"]
+            bad = s["hosts_failed"] or s["hosts_incomplete"]
+        else:
+            bad = any(r["status"] in FAILED for r in do_apply(plan, hosts, cfg, args))
+    except (OSError, RuntimeError, ValueError) as e:
+        say("error: %s" % e)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        say("\ninterrupted")
+        return EXIT_INTERRUPTED
+    return EXIT_INCOMPLETE if bad else EXIT_OK
 
 
 if __name__ == "__main__":

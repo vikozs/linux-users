@@ -22,23 +22,32 @@ Discover:
 
 - Enumerates accounts from `passwd`, joins password status and aging from
   `shadow` (hashes are never collected), and last-login age from `lastlog`.
-- Reads sudoers (`/etc/sudoers` and `sudoers.d`) and per-user
-  `authorized_keys`.
+- Reads sudoers with everything it includes, and the `authorized_keys` of every
+  account, system accounts too. The keys themselves are not collected.
+- Works out which accounts a sudoers rule names: directly, by UID, in a list or
+  `User_Alias`, or through a group, also a primary one.
 - Flags duplicate UID 0, empty passwords, never-expiring passwords, accounts
-  that have never logged in, NOPASSWD sudo grants, and weak (`ssh-dss`) keys.
+  that have never logged in, sudo without a password (`NOPASSWD`,
+  `!authenticate`), and weak (`ssh-dss`) keys.
+- Says what it could not read, for example `shadow` without sudo, and marks that
+  host as incomplete.
 - Marks stale accounts: a login account (UID >= 1000, real shell) whose last
-  login is older than the threshold and that is not protected.
+  login is older than the threshold and that is not protected. An account that
+  is already locked and expired is left out.
 
 Apply:
 
 - Locks (`usermod -L`) and, with `--expire`, expires (`chage -E`) the stale
-  accounts a plan proposes.
+  accounts a plan proposes. An account is expired only after it was locked, and
+  one that was locked before is only touched with `--expire`.
 - Re-runs discovery first and only acts on accounts that are still stale, so
   anyone who logged in since the audit is skipped.
 - Never runs `userdel`, never removes keys, never edits sudoers. Without
   `--expire` only the password is locked, so apply warns about accounts whose SSH
   keys stay valid.
 - Only connects to hosts in the `-H` list, even if the plan names more.
+- Uses the limit the plan was made with. `--stale-days` replaces it, and can only
+  leave out planned accounts, never add one.
 
 ## Protection
 
@@ -100,18 +109,34 @@ Passwords travel via stdin or the `SSHPASS` env var, never on the command line.
 
 `users_report.xlsx` sheets:
 
-- Summary: per host, account count, stale count, issue count, weak-key count.
+- Summary: per host, counts of accounts, stale accounts, issues, flagged accounts
+  and weak keys, and whether the host was read completely.
 - Accounts: every account, with UID, shell, password status, never-expires
   flag, last-login age, sudo capability, and flags.
 - Stale Candidates: the accounts apply would lock.
 - Sudoers: grant entries, with NOPASSWD highlighted.
 - SSH Keys: per-user key inventory, with weak types highlighted.
-- Issues: duplicate UID 0, duplicate UIDs, empty passwords.
-- Errors: hosts that could not be reached.
+- Issues: duplicate UID 0, duplicate UIDs, empty passwords, sudo without a
+  password by default.
+- Errors: hosts that could not be reached, and what could not be read.
 - About: tool version, build stamp, threshold, protected accounts, totals.
 
 `users_plan.json` is the same data as structured input for `apply`, which
-writes `users_results.json` recording what was locked per host.
+writes `users_results.json` recording what was locked per host. It is written
+after every host, so an interrupted run leaves a record too.
+
+These files name accounts without a password, so they are readable by you only.
+Hosts are named as in the host list; the name a machine reports is a separate
+column.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. Hosts skipped because they are not in the `-H` list do not count as errors |
+| 2 | Bad command line, or a file that cannot be read or written |
+| 3 | A host failed or was read only in part, or an account could not be locked or expired |
+| 130 | Interrupted with Ctrl-C |
 
 ## Development
 

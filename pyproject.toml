@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-users"
-version = "1.0.1"
+version = "1.1.0"
 description = "Account and access lifecycle audit and remediation for RHEL 9. Audit local accounts, sudoers and SSH keys; lock/expire stale accounts with re-validation. Never deletes."
 readme = "README.md"
 requires-python = ">=3.9"

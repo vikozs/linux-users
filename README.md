@@ -35,14 +35,19 @@ Apply:
   accounts a plan proposes.
 - Re-runs discovery first and only acts on accounts that are still stale, so
   anyone who logged in since the audit is skipped.
-- Never runs `userdel`, never removes keys, never edits sudoers.
+- Never runs `userdel`, never removes keys, never edits sudoers. Without
+  `--expire` only the password is locked, so apply warns about accounts whose SSH
+  keys stay valid.
+- Only connects to hosts in the `-H` list, even if the plan names more.
 
 ## Protection
 
 These are never touched, and are re-checked at apply time as a second guard:
 
 - `root` and every account with UID < 1000.
-- The account you connect as (`-u`), so you never lock yourself out.
+- The account you connect as (`-u`, `hosts.txt` or the live session), so you never
+  lock yourself out.
+- Accounts with an unusual name. They are flagged in the report instead.
 - Anything named with `--protect NAME` (repeatable).
 
 Accounts whose last login is unknown or "never" are never auto-locked.

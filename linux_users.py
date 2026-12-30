@@ -34,10 +34,10 @@ import json
 import re
 import sys
 
-from ssh_exec import SSHConfig, parse_hosts, run_fleet, run_one
+from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.0.0"
-BUILD = "2026-07-31.initial"
+__version__ = "1.0.1"
+BUILD = "2026-12-30.1.0.1"
 
 PLAN_SCHEMA = "linux-users.account-plan"
 RESULT_SCHEMA = "linux-users.apply-result"
@@ -48,6 +48,8 @@ LOGIN_UID_MIN = 1000
 NOLOGIN_SHELLS = {"/usr/sbin/nologin", "/sbin/nologin", "/bin/false",
                   "/usr/bin/false", "", "/bin/sync"}
 WEAK_KEY_TYPES = {"ssh-dss"}          # DSA is deprecated/disabled in RHEL 9
+# Names apply will act on. Anything else is reported, never passed to usermod.
+SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@\\+-]*\$?")
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +63,7 @@ echo "===FACTS==="
 echo "hostname=$(hostname -f 2>/dev/null || hostname)"
 echo "distro=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || echo unknown)"
 echo "now_epoch=$now"
+echo "login_user=${SUDO_USER:-$(id -un 2>/dev/null)}"
 
 echo "===PASSWD==="
 getent passwd
@@ -126,7 +129,7 @@ def build_lock_script(users, expire):
         lines.append("if usermod -L %s 2>/dev/null; then st=ok; else st=fail; fi" % q)
         if expire:
             lines.append("chage -E 1 %s >/dev/null 2>&1 || true" % q)
-        lines.append('echo "%s|$st"' % u)
+        lines.append('printf "%%s|%%s\\n" %s "$st"' % q)
     lines.append('echo "===END==="')
     return "\n".join(lines) + "\n"
 
@@ -143,7 +146,9 @@ def _shquote(s):
 
 def split_sections(stdout):
     out, cur = {}, None
-    for line in stdout.splitlines():
+    # Not splitlines(): it also breaks on \f, \v, \x1c-\x1e and U+0085, which the
+    # remote shell does not, so remote data could forge a section header.
+    for line in stdout.split("\n"):
         s = line.strip()
         m = re.match(r"^===([A-Z]+)===$", s)
         if m:
@@ -225,7 +230,7 @@ def parse_sudoers(lines):
 def parse_keys(lines):
     out = []
     for line in lines:
-        parts = line.split("|")
+        parts = line.split("|", 2)
         if len(parts) != 3:
             continue
         user, typ, comment = parts
@@ -265,6 +270,8 @@ def account_flags(acc):
         flags.append("login shell but password locked")
     if acc["last_login"]["never"] and acc["is_login"] and acc["uid"] >= LOGIN_UID_MIN:
         flags.append("never logged in")
+    if not SAFE_NAME.fullmatch(acc["name"]):
+        flags.append("unusual account name (never auto-locked)")
     return flags
 
 
@@ -296,6 +303,7 @@ def build_accounts(sections, service_user, protect, stale_days):
         acc["stale"] = bool(
             acc["is_login"] and acc["uid"] >= LOGIN_UID_MIN
             and not acc["protected"]
+            and SAFE_NAME.fullmatch(name)
             and ll.get("known") and ll.get("days") is not None
             and ll["days"] > stale_days)
         accounts.append(acc)
@@ -332,6 +340,9 @@ def host_record(res, service_user, protect, stale_days):
                 "counts": {"accounts": 0, "stale": 0, "issues": 0}}
     sec = split_sections(res.stdout)
     facts = parse_facts(sec.get("FACTS", []))
+    # The account this very session logged in as, whatever -u or the plan says.
+    protect = set(protect) | {facts["login_user"]} if facts.get("login_user") \
+        else set(protect)
     accounts, sudoers = build_accounts(sec, service_user, protect, stale_days)
     keys = parse_keys(sec.get("KEYS", []))
     checks = fleet_checks(accounts)
@@ -622,21 +633,31 @@ def _confirm(prompt, force):
 def do_apply(plan, hosts, cfg, args):
     protect = set(plan.get("options", {}).get("protect", [])) | set(args.protect or [])
     service_user = plan.get("options", {}).get("service_user") or args.user
+    if args.user:
+        protect.add(args.user)
     stale_days = plan.get("options", {}).get("stale_days", args.stale_days)
     say("linux-users %s [build %s] — apply%s (lock%s)"
         % (__version__, BUILD, "", ", expire" if args.expire else ""))
-    by_target = {h["target"]: h for h in hosts}
+    by_label = {host_label(h): h for h in hosts}
     plan_by_host = {h["host"]: h for h in plan["hosts"] if h["reachable"]}
     results = []
     for host_target, prec in plan_by_host.items():
         planned = {c["user"] for c in prec["candidates"]}
         if not planned:
             continue
-        host = by_target.get(host_target) or {"target": host_target,
-                                              "user": None, "port": None}
+        host = by_label.get(host_target)
+        if host is None:
+            # -H is the boundary: never connect to a host only the plan names.
+            results.append({"host": host_target, "reachable": None,
+                            "error": "not in the -H host list",
+                            "locked": [], "skipped": sorted(planned),
+                            "status": "not_in_hosts"})
+            say("  %-40s skipped: not in the -H host list" % host_target)
+            continue
+        host_protect = protect | ({host["user"]} if host.get("user") else set())
         # RE-VALIDATE: re-run discover, recompute live stale set
         live = run_one(host, DISCOVER_SCRIPT, cfg)
-        rec = host_record(live, service_user, protect, stale_days)
+        rec = host_record(live, service_user, host_protect, stale_days)
         if not rec["reachable"]:
             results.append({"host": host_target, "reachable": False,
                             "error": rec["error"], "locked": [], "skipped": []})
@@ -646,7 +667,7 @@ def do_apply(plan, hosts, cfg, args):
         # extra safety: never act on a protected name even if it slipped through
         eligible = sorted(u for u in (planned & live_stale)
                           if not is_protected(
-                              u, _uid_of(rec, u), service_user, protect))
+                              u, _uid_of(rec, u), service_user, host_protect))
         drifted = sorted(planned - live_stale)   # logged in since discover, etc.
         if not eligible:
             say("  %-40s nothing still eligible (%d drifted)"
@@ -655,6 +676,13 @@ def do_apply(plan, hosts, cfg, args):
                             "locked": [], "skipped": drifted,
                             "status": "no_action"})
             continue
+        # usermod -L locks the password only. A key in authorized_keys keeps
+        # working unless the account is also expired, so never hide that.
+        with_keys = [] if args.expire else sorted(
+            {k["user"] for k in rec["keys"]} & set(eligible))
+        if with_keys:
+            say("  %s: SSH keys stay valid without --expire for: %s"
+                % (rec["hostname"], ", ".join(with_keys)))
         prompt = ("  Lock%s %d account(s) on %s: %s?"
                   % ("/expire" if args.expire else "", len(eligible),
                      rec["hostname"], ", ".join(eligible)))
@@ -666,11 +694,20 @@ def do_apply(plan, hosts, cfg, args):
             continue
         out = run_one(host, build_lock_script(eligible, args.expire), cfg)
         locked, failed = _parse_lock(out)
+        unknown = [u for u in eligible if u not in locked and u not in failed]
+        status = ("error" if not out.ok or unknown
+                  else "partial" if failed else "applied")
         results.append({"host": host_target, "reachable": True,
-                        "locked": locked, "failed": failed,
-                        "skipped": drifted, "status": "applied"})
+                        "locked": locked, "failed": failed, "unknown": unknown,
+                        "ssh_keys_still_valid": [u for u in with_keys
+                                                 if u in locked],
+                        "error": out.error, "skipped": drifted,
+                        "status": status})
         say("    locked %d, failed %d, drifted %d"
             % (len(locked), len(failed), len(drifted)))
+        if status == "error":
+            say("    ERROR: %s; state unknown for: %s"
+                % (out.error or "incomplete output", ", ".join(unknown) or "none"))
     _write_results(args.results, plan, results)
     _summarize(results)
     return results
@@ -684,12 +721,12 @@ def _uid_of(rec, name):
 
 
 def _parse_lock(res):
+    # Parse whatever arrived even when the run failed: accounts reported before
+    # a dropped connection really are locked.
     locked, failed = [], []
-    if not res.ok:
-        return locked, failed
     for line in split_sections(res.stdout).get("LOCK", []):
         if "|" in line:
-            u, st = line.split("|", 1)
+            u, st = line.rsplit("|", 1)
             (locked if st.strip() == "ok" else failed).append(u)
     return locked, failed
 
@@ -709,9 +746,10 @@ def _write_results(path, plan, results):
 
 def _summarize(results):
     locked = sum(len(r.get("locked", [])) for r in results)
-    failed = sum(len(r.get("failed", [])) for r in results)
+    failed = sum(len(r.get("failed", [])) + len(r.get("unknown", []))
+                 for r in results)
     skipped = sum(len(r.get("skipped", [])) for r in results)
-    say("\nLocked: %d  failed: %d  skipped/drifted: %d" % (locked, failed, skipped))
+    say("\nLocked: %d  failed or unknown: %d  skipped/drifted: %d" % (locked, failed, skipped))
 
 
 # ---------------------------------------------------------------------------

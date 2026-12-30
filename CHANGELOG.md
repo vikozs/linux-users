@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.1.0] - 2026-12-30
+
+### Added
+- What could not be read on a host is reported, and the host counts as
+  incomplete. Output that was cut off is no longer taken for a full audit.
+- Exit code 3 when a host failed or was read only in part, or an account could
+  not be locked or expired. Exit code 2 with a short message for a missing file.
+- Results are written after every host, also when apply is interrupted.
+- `declined`, `drifted`, `already_locked` and `expire_failed` in the results.
+- Rules for a UID (`#1001`), `!authenticate` and included files in sudoers.
+- IPv6 addresses with a port in the host list: `[2001:db8::1]:2222`.
+
+### Changed
+- The Sudo column follows groups, lists, aliases and UIDs in sudoers, not only
+  membership in wheel and sudo.
+- `authorized_keys` of system accounts are listed too.
+- Accounts that are already locked are only acted on with `--expire`, and are no
+  longer proposed once they are locked and expired.
+- Issues counts the rows of the Issues sheet. Flagged accounts have their own
+  column.
+- The prompt and the report name a host as in the host list. The name it reports
+  is shown next to it.
+- Plan, results and report are readable by the owner only.
+
+### Fixed
+- `apply --stale-days` was ignored.
+- `--expire` expired an account that could not be locked, and hid a failed
+  `chage`.
+- An account with an empty shell field counts as a login account; `shutdown` and
+  `halt` do not.
+- The last key in a file without a final newline was missed, and a key without a
+  comment showed the key as its comment.
+- Last logins were not understood on hosts with another language.
+- An unknown password state was shown as "password never expires".
+- Control characters from a host stopped the report, and reached the terminal.
+- A host or user name that starts with `-` is refused.
+
 ## [1.0.1] - 2026-12-30
 
 ### Security

@@ -1,11 +1,11 @@
 {
   "schema": "linux-users.account-plan",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "generated": "2026-07-31T17:51:05+00:00",
   "generator": {
     "tool": "linux-users",
-    "version": "1.0.0",
-    "build": "2026-07-31.initial"
+    "version": "1.1.0",
+    "build": "2026-12-30.1.1.0"
   },
   "options": {
     "stale_days": 90,
@@ -18,8 +18,9 @@
     "hosts_failed": 1,
     "accounts_total": 12,
     "stale_candidates": 3,
-    "issues": 10,
-    "weak_keys": 1
+    "issues": 2,
+    "weak_keys": 1,
+    "hosts_incomplete": 0
   },
   "hosts": [
     {
@@ -55,7 +56,8 @@
             "password never expires",
             "login shell but password locked"
           ],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "backdoor",
@@ -78,7 +80,8 @@
           "flags": [
             "password never expires"
           ],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "svc-nolog",
@@ -99,7 +102,8 @@
           "sudo_capable": false,
           "protected": true,
           "flags": [],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "alice",
@@ -120,7 +124,8 @@
           "sudo_capable": true,
           "protected": false,
           "flags": [],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "bob",
@@ -143,7 +148,8 @@
           "flags": [
             "password never expires"
           ],
-          "stale": true
+          "stale": true,
+          "expired": false
         },
         {
           "name": "carol",
@@ -168,7 +174,8 @@
             "login shell but password locked",
             "never logged in"
           ],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "dave",
@@ -189,7 +196,8 @@
           "sudo_capable": false,
           "protected": false,
           "flags": [],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "eve",
@@ -213,7 +221,8 @@
             "empty password",
             "password never expires"
           ],
-          "stale": true
+          "stale": true,
+          "expired": false
         },
         {
           "name": "olduser",
@@ -237,7 +246,8 @@
             "password never expires",
             "login shell but password locked"
           ],
-          "stale": true
+          "stale": true,
+          "expired": false
         },
         {
           "name": "local.user",
@@ -258,7 +268,8 @@
           "sudo_capable": false,
           "protected": true,
           "flags": [],
-          "stale": false
+          "stale": false,
+          "expired": false
         }
       ],
       "sudoers": [
@@ -320,15 +331,17 @@
           "user": "olduser",
           "uid": 1006,
           "last_login_days": 400,
-          "action": "lock_account"
+          "action": "expire_account"
         }
       ],
       "counts": {
         "accounts": 10,
         "stale": 3,
-        "issues": 9,
-        "weak_keys": 1
-      }
+        "issues": 2,
+        "weak_keys": 1,
+        "flagged": 6
+      },
+      "problems": []
     },
     {
       "host": "db01.hostname.loc",
@@ -363,7 +376,8 @@
             "password never expires",
             "login shell but password locked"
           ],
-          "stale": false
+          "stale": false,
+          "expired": false
         },
         {
           "name": "local.user",
@@ -384,7 +398,8 @@
           "sudo_capable": false,
           "protected": true,
           "flags": [],
-          "stale": false
+          "stale": false,
+          "expired": false
         }
       ],
       "sudoers": [],
@@ -398,9 +413,11 @@
       "counts": {
         "accounts": 2,
         "stale": 0,
-        "issues": 1,
-        "weak_keys": 0
-      }
+        "issues": 0,
+        "weak_keys": 0,
+        "flagged": 1
+      },
+      "problems": []
     },
     {
       "host": "app02.hostname.loc",
@@ -416,7 +433,8 @@
         "accounts": 0,
         "stale": 0,
         "issues": 0
-      }
+      },
+      "problems": []
     }
   ],
   "notes": [

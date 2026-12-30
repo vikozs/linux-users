@@ -38,8 +38,9 @@ olduser|400
 ===SUDOERS===
 /etc/sudoers|%wheel ALL=(ALL) ALL
 /etc/sudoers.d/deploy|deploy ALL=(ALL) NOPASSWD:ALL
-===WHEEL===
-alice
+===GROUPS===
+wheel|10|alice
+deploy|1200|
 ===KEYS===
 alice|ssh-ed25519|alice@laptop
 bob|ssh-dss|bob-old-key
